@@ -1,0 +1,8 @@
+(* Test executable basis: the cose library (which pulls in the vendored sml-cbor)
+ * plus the harness, vectors and runner. *)
+$(SML_LIB)/basis/basis.mlb
+../src/cose.mlb
+harness.sml
+test.sml
+entry.sml
+main.sml

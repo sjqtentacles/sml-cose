@@ -1,0 +1,9 @@
+(* MLB for the sml-cose library: the vendored sml-cbor core loaded first, then
+ * the COSE facade.
+ *
+ * The dependency .mlb file is brought in WITHOUT a `local` wrapper so that
+ * consumers (the test suite, examples) can use `Cbor` alongside `Cose`. *)
+$(SML_LIB)/basis/basis.mlb
+../lib/github.com/sjqtentacles/sml-cbor/lib/github.com/sjqtentacles/sml-cbor/sources.mlb
+cose.sig
+cose.sml
