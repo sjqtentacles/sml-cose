@@ -13,7 +13,7 @@
 MLTON      ?= mlton
 POLY       ?= poly
 BIN        := bin
-CBORDIR    := lib/github.com/sjqtentacles/sml-cbor/lib/github.com/sjqtentacles/sml-cbor
+CBORDIR    := lib/github.com/sjqtentacles/sml-cbor
 TEST_MLB   := test/test.mlb
 SRCS       := $(wildcard $(CBORDIR)/*.sml $(CBORDIR)/*.sig $(CBORDIR)/*.mlb) \
               $(wildcard src/*.sml src/*.sig src/*.mlb) \
