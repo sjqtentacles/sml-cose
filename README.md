@@ -1,5 +1,7 @@
 # sml-cose
 
+[![CI](https://github.com/sjqtentacles/sml-cose/actions/workflows/ci.yml/badge.svg)](https://github.com/sjqtentacles/sml-cose/actions/workflows/ci.yml)
+
 **COSE** — CBOR Object Signing and Encryption ([RFC 8152](https://www.rfc-editor.org/rfc/rfc8152)
 / [RFC 9052](https://www.rfc-editor.org/rfc/rfc9052)) message *structures* in pure
 Standard ML, built on the vendored [`sml-cbor`](https://github.com/sjqtentacles/sml-cbor)
