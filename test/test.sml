@@ -168,6 +168,150 @@ struct
       val () = case C.decodeSign1 (C.encodeSign1 detached) of
                  SOME s => checkBool "nil payload round-trips" (true, #payload s = NONE)
                | NONE => check "nil payload round-trips" false
+
+      (* ---- received messages -------------------------------------------- *)
+      fun hexOpt NONE = "NONE"
+        | hexOpt (SOME s) = bytesToHex s
+      fun hexList NONE = "NONE"
+        | hexList (SOME l) = String.concatWith "," (List.map bytesToHex l)
+      fun malformed f = (ignore (f ()); false) handle C.Malformed _ => true
+      fun badProtected h = malformed (fn () => C.decodeProtected (hexToBytes h))
+      fun isSign1 h = Option.isSome (C.decodeSign1 (hexToBytes h))
+      fun header rest : C.header =
+        { alg = NONE, crit = [], contentType = NONE, kid = NONE, iv = NONE
+        , rest = rest }
+      fun lbl n = Cbor.Uint (IntInf.fromInt n)
+      fun roundTrip pairs =
+        bytesToHex (Cbor.encodeCanonical
+          (C.headerToCbor (C.headerFromCbor (Cbor.Map pairs))))
+
+      val () = section "protected header bytes as received"
+      (* {1: -7} with -7 as 38 06, and an unsorted {4: '1', 1: -7} *)
+      val nonCanon = hexToBytes "8444a1013806a0f640"
+      val () = checkBool "non-canonical message decodes"
+                 (true, Option.isSome (C.decodeSign1 nonCanon))
+      val () = checkString "non-canonical integer kept"
+                 ("a1013806", hexOpt (C.receivedProtected nonCanon))
+      val () = checkString "map order kept"
+                 ("a20441310126",
+                  hexOpt (C.receivedProtected (hexToBytes "d28446a20441310126a0f640")))
+      val () = checkString "its Sig_structure covers those bytes"
+                 ("846a5369676e61747572653144a10138064043616263",
+                  bytesToHex (C.sigStructure1
+                    { bodyProtected = valOf (C.receivedProtected nonCanon)
+                    , externalAad = "", payload = "abc" }))
+      val () = checkString "Encrypt0" ("a10126", hexOpt (C.receivedProtected eEnc))
+      val () = checkString "Sign: body" ("", hexOpt (C.receivedProtected sEnc))
+      val () = checkString "Sign: signers"
+                 ("a10126", hexList (C.receivedSignerProtected sEnc))
+      val () = checkString "Sign: signer bytes kept"
+                 ("a1013806,",
+                  hexList (C.receivedSignerProtected
+                    (hexToBytes "8440a0f6828344a1013806a0408340a040")))
+      val () = checkString "Sign1 has no signers" ("NONE",
+                  hexList (C.receivedSignerProtected nonCanon))
+      val () = checkString "trailing byte -> NONE" ("NONE",
+                  hexOpt (C.receivedProtected (nonCanon ^ "x")))
+      val () = checkString "other tag -> NONE" ("NONE",
+                  hexOpt (C.receivedProtected (hexToBytes "c18440a0f640")))
+
+      val () = section "structures by message type"
+      (* RFC 8152 C.1.1: one signer, empty body header *)
+      val () = checkString "Signature (5 elements)"
+                 ("85695369676e61747572654043a1012640\
+                  \54546869732069732074686520636f6e74656e742e",
+                  bytesToHex (C.sigStructureMulti
+                    { bodyProtected = "", signProtected = hexToBytes "a10126"
+                    , externalAad = "", payload = payload }))
+      val () = checkString "Signature1 == sigStructure"
+                 (sigStructHex, bytesToHex (C.sigStructure1
+                    { bodyProtected = hexToBytes "a10126", externalAad = ""
+                    , payload = payload }))
+      val () = checkString "MAC0 == sigStructure"
+                 (bytesToHex (C.sigStructure
+                    { context = "MAC0", bodyProtected = protected
+                    , externalAad = "x", payload = payload }),
+                  bytesToHex (C.macStructure
+                    { context = "MAC0", bodyProtected = hexToBytes "a10126"
+                    , externalAad = "x", payload = payload }))
+      val () = checkString "Encrypt0 (3 elements)"
+                 ("8368456e63727970743043a101014178",
+                  bytesToHex (C.encStructure
+                    { context = "Encrypt0", protected = hexToBytes "a10101"
+                    , externalAad = "x" }))
+      val () = checkString "h'a0' becomes a zero-length bstr"
+                 ("8368456e6372797074304040",
+                  bytesToHex (C.encStructure
+                    { context = "Encrypt0", protected = "\160", externalAad = "" }))
+      val () = checkBool "sigStructure rejects \"Signature\""
+                 (true, (ignore (C.sigStructure
+                    { context = "Signature", bodyProtected = C.emptyHeader
+                    , externalAad = "", payload = payload }); false)
+                  handle Fail _ => true)
+
+      val () = section "text values for labels 1-3"
+      val () = checkString "text content type kept" ("a103626162",
+                 roundTrip [(lbl 3, Cbor.Text "ab")])
+      val () = checkString "text alg kept" ("a101626162",
+                 roundTrip [(lbl 1, Cbor.Text "ab")])
+      val () = checkString "crit with a text label kept" ("a1028201626162",
+                 roundTrip [(lbl 2, Cbor.Array [lbl 1, Cbor.Text "ab"])])
+      val textual = C.headerFromCbor
+                      (Cbor.Map [(lbl 3, Cbor.Text "ab"), (lbl 1, lbl 5)])
+      val () = checkBool "text pair is in rest"
+                 (true, #contentType textual = NONE
+                        andalso #alg textual = SOME (IntInf.fromInt 5)
+                        andalso List.length (#rest textual) = 1)
+
+      val () = section "invalid values for labels 1-5"
+      val () = checkBool "bstr alg" (true, badProtected "a10140")
+      val () = checkBool "crit not an array" (true, badProtected "a10201")
+      val () = checkBool "empty crit" (true, badProtected "a10280")
+      val () = checkBool "bstr in crit" (true, badProtected "a1028140")
+      val () = checkBool "bstr content type" (true, badProtected "a10340")
+      val () = checkBool "integer kid" (true, badProtected "a10401")
+      val () = checkBool "text IV" (true, badProtected "a10560")
+      val () = checkBool "in a message -> NONE" (false, isSign1 "8440a10401f640")
+
+      val () = section "duplicate labels"
+      val () = checkBool "typed label" (true, badProtected "a201260127")
+      val () = checkBool "other label, two encodings"
+                 (true, badProtected "a30901613100190009f6")
+      val () = checkBool "in a message -> NONE" (false, isSign1 "8440a201260127f640")
+      val () = checkBool "distinct labels accepted"
+                 (false, badProtected "a4012620012101613100")
+      val () = checkBool "encode: rest repeats alg"
+                 (true, malformed (fn () => C.encodeProtected
+                    { alg = SOME (IntInf.fromInt ~7), crit = [], contentType = NONE
+                    , kid = NONE, iv = NONE, rest = [(lbl 1, lbl 7)] }))
+      val () = checkBool "encode: rest repeats itself"
+                 (true, malformed (fn () => C.headerToCbor
+                    (header [(lbl 9, lbl 1), (lbl 8, lbl 1), (lbl 9, lbl 2)])))
+
+      val () = section "trailing bytes"
+      val () = checkBool "message alone" (true, isSign1 "8440a0f640")
+      val () = checkBool "message + 00ff" (false, isSign1 "8440a0f64000ff")
+      val () = checkBool "tagged message + 00" (false, isSign1 (sign1Hex ^ "00"))
+      val () = checkBool "protected map + ff" (true, badProtected "a10126ff")
+      (* every head width, nesting, tags, simple values and floats *)
+      val wide = "a80901\
+                 \0a1b8000000000000000\
+                 \0b5803616263\
+                 \0c59000161\
+                 \0d7a0000000161\
+                 \0e8401c10282f6f8ff80\
+                 \0fa201a00280\
+                 \10fb3ff0000000000000"
+      val () = checkBool "all head forms measured" (false, badProtected wide)
+      val () = checkBool "all head forms + 00" (true, badProtected (wide ^ "00"))
+
+      val () = section "headers that are not maps"
+      val () = checkBool "invalid CBOR" (true, badProtected "ff")
+      val () = checkBool "truncated map" (true, badProtected "a101")
+      val () = checkBool "protected integer" (true, badProtected "05")
+      val () = checkBool "headerFromCbor" (true, malformed (fn () => C.headerFromCbor (lbl 5)))
+      val () = checkBool "unprotected integer -> NONE" (false, isSign1 "844005f640")
+      val () = checkBool "h'a0' is an empty header" (false, badProtected "a0")
     in
       Harness.run ()
     end

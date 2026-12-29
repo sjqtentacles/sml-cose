@@ -7,6 +7,8 @@
 
 structure Cose :> COSE =
 struct
+  exception Malformed of string
+
   type header =
     { alg         : IntInf.int option
     , crit        : IntInf.int list
@@ -35,35 +37,135 @@ struct
   fun isLbl n (Cbor.Uint m, _) = m = IntInf.fromInt n
     | isLbl _ _ = false
 
+  (* ---- whole-input decoding ---------------------------------------------- *)
+
+  (* Offset just past the first CBOR item of `s`. Only called on input that
+     Cbor.decode has accepted, so every head and length is known to be good. *)
+  fun itemEnd s =
+    let
+      fun byte i = Char.ord (String.sub (s, i))
+      fun number (i, n, acc) =
+        if n = 0 then acc else number (i + 1, n - 1, acc * 256 + byte i)
+      fun items (i, 0) = i
+        | items (i, n) = items (item i, n - 1)
+      and item i =
+        let
+          val major = byte i div 32
+          val info = byte i mod 32
+          val width = case info of 24 => 1 | 25 => 2 | 26 => 4 | 27 => 8 | _ => 0
+          val next = i + 1 + width
+          (* a length or count; other arguments may not fit in an int *)
+          fun arg () = if info < 24 then info else number (i + 1, width, 0)
+        in
+          case major of
+            2 => next + arg ()
+          | 3 => next + arg ()
+          | 4 => items (next, arg ())
+          | 5 => items (items (next, arg ()), arg ())
+          | 6 => item next
+          | _ => next
+        end
+    in
+      item 0
+    end
+
+  (* Decode exactly one item: bytes left over after it are an error. *)
+  fun decodeWhole s =
+    let
+      val v = Cbor.decode s
+              handle _ => raise Malformed "invalid or unsupported CBOR"
+    in
+      if itemEnd s = String.size s then v
+      else raise Malformed "trailing bytes after the CBOR item"
+    end
+
   (* ---- header map <-> CBOR ----------------------------------------------- *)
 
+  (* Are two of these strings equal? A merge sort, since a received header may
+     hold any number of labels. *)
+  fun hasDuplicate (xs : string list) =
+    let
+      exception Dup
+      fun merge ([], ys, acc) = List.revAppend (acc, ys)
+        | merge (xs, [], acc) = List.revAppend (acc, xs)
+        | merge (x :: xs, y :: ys, acc) =
+            (case String.compare (x, y) of
+               LESS => merge (xs, y :: ys, x :: acc)
+             | GREATER => merge (x :: xs, ys, y :: acc)
+             | EQUAL => raise Dup)
+      fun split ([], a, b) = (a, b)
+        | split (x :: xs, a, b) = split (xs, b, x :: a)
+      fun sort [] = []
+        | sort [x] = [x]
+        | sort xs =
+            let val (a, b) = split (xs, [], []) in merge (sort a, sort b, []) end
+    in
+      (ignore (sort xs); false) handle Dup => true
+    end
+
+  fun checkLabels pairs =
+    if hasDuplicate (List.map (fn (k, _) => Cbor.encodeCanonical k) pairs)
+    then raise Malformed "duplicate header label"
+    else pairs
+
   fun headerToPairs (h : header) : (Cbor.t * Cbor.t) list =
-    (case #alg h of SOME a => [(lbl 1, intToCbor a)] | NONE => [])
+    checkLabels
+    ((case #alg h of SOME a => [(lbl 1, intToCbor a)] | NONE => [])
     @ (case #crit h of [] => [] | cs => [(lbl 2, Cbor.Array (List.map intToCbor cs))])
     @ (case #contentType h of SOME c => [(lbl 3, intToCbor c)] | NONE => [])
     @ (case #kid h of SOME k => [(lbl 4, Cbor.Bytes k)] | NONE => [])
     @ (case #iv h of SOME v => [(lbl 5, Cbor.Bytes v)] | NONE => [])
-    @ #rest h
+    @ #rest h)
 
   fun headerToCbor h = Cbor.Map (headerToPairs h)
 
+  (* Labels 1 and 3 may also be text, and crit may list text labels. The typed
+     fields cannot hold those, so such a pair stays in `rest`, as received. Any
+     other type for labels 1-5 is an error. *)
   fun headerFromCbor (Cbor.Map pairs) : header =
     let
+      val _ = checkLabels pairs
+      fun bad what = raise Malformed ("bad value for header " ^ what)
       fun valOfLbl n = Option.map #2 (List.find (isLbl n) pairs)
-      val alg = case valOfLbl 1 of SOME v => cborToInt v | NONE => NONE
-      val crit = case valOfLbl 2 of
-                   SOME (Cbor.Array xs) => List.mapPartial cborToInt xs
-                 | _ => []
-      val ct = case valOfLbl 3 of SOME v => cborToInt v | NONE => NONE
-      val kid = case valOfLbl 4 of SOME (Cbor.Bytes s) => SOME s | _ => NONE
-      val iv = case valOfLbl 5 of SOME (Cbor.Bytes s) => SOME s | _ => NONE
-      val known = [1, 2, 3, 4, 5]
-      val rest = List.filter
-                   (fn p => not (List.exists (fn n => isLbl n p) known)) pairs
+      fun intOrText (n, what) =
+        case valOfLbl n of
+          NONE => NONE
+        | SOME (Cbor.Text _) => NONE
+        | SOME v => (case cborToInt v of NONE => bad what | i => i)
+      fun bytes (n, what) =
+        case valOfLbl n of
+          NONE => NONE
+        | SOME (Cbor.Bytes s) => SOME s
+        | SOME _ => bad what
+      fun isText (Cbor.Text _) = true
+        | isText _ = false
+      val crit =
+        case valOfLbl 2 of
+          NONE => []
+        | SOME (Cbor.Array (xs as _ :: _)) =>
+            let
+              val ints = List.mapPartial cborToInt xs
+              val texts = List.filter isText xs
+            in
+              if List.length ints + List.length texts <> List.length xs
+              then bad "crit"
+              else if List.null texts then ints else []
+            end
+        | SOME _ => bad "crit"
+      val alg = intOrText (1, "alg")
+      val ct = intOrText (3, "content type")
+      val kid = bytes (4, "kid")
+      val iv = bytes (5, "IV")
+      fun typed p =
+        (isLbl 1 p andalso Option.isSome alg)
+        orelse (isLbl 2 p andalso not (List.null crit))
+        orelse (isLbl 3 p andalso Option.isSome ct)
+        orelse isLbl 4 p orelse isLbl 5 p
     in
-      { alg = alg, crit = crit, contentType = ct, kid = kid, iv = iv, rest = rest }
+      { alg = alg, crit = crit, contentType = ct, kid = kid, iv = iv
+      , rest = List.filter (not o typed) pairs }
     end
-    | headerFromCbor _ = emptyHeader
+    | headerFromCbor _ = raise Malformed "header is not a map"
 
   (* Protected header: empty -> empty bstr; otherwise canonical CBOR map. *)
   fun encodeProtected (h : header) : string =
@@ -73,7 +175,7 @@ struct
 
   fun decodeProtected (s : string) : header =
     if s = "" then emptyHeader
-    else headerFromCbor (Cbor.decode s)
+    else headerFromCbor (decodeWhole s)
 
   (* ---- shared field encoders --------------------------------------------- *)
 
@@ -95,7 +197,7 @@ struct
   (* Accept the value tagged with `tag`, or the bare item (untagged), and apply
      `f` to the inner CBOR; any structural mismatch yields NONE. *)
   fun decodeTagged tag f bytes =
-    (case Cbor.decode bytes of
+    (case decodeWhole bytes of
        Cbor.Tag (t, inner) =>
          if t = IntInf.fromInt tag then SOME (f inner) else NONE
      | other => SOME (f other))
@@ -227,13 +329,60 @@ struct
         | _ => raise Fail "bad COSE_Encrypt0")
       bytes
 
-  (* ---- Sig_structure / MAC_structure ------------------------------------- *)
+  (* ---- protected headers as received ------------------------------------- *)
+
+  fun messageFields bytes =
+    case decodeWhole bytes of
+      Cbor.Tag (t, Cbor.Array xs) =>
+        if List.exists (fn n => t = IntInf.fromInt n) [16, 17, 18, 98] then xs
+        else raise Fail "not a COSE message"
+    | Cbor.Array xs => xs
+    | _ => raise Fail "not a COSE message"
+
+  fun receivedProtected bytes =
+    (case messageFields bytes of
+       p :: _ :: _ :: _ => SOME (bstrVal p)
+     | _ => NONE)
+    handle _ => NONE
+
+  fun receivedSignerProtected bytes =
+    (case messageFields bytes of
+       [_, _, _, Cbor.Array sigs] =>
+         SOME (List.map (fn Cbor.Array [p, _, _] => bstrVal p
+                          | _ => raise Fail "bad COSE_Signature") sigs)
+     | _ => NONE)
+    handle _ => NONE
+
+  (* ---- Sig_structure / MAC_structure / Enc_structure --------------------- *)
+
+  (* An empty map may be sent as h'a0' or as a zero-length bstr; the structures
+     use the zero-length form for both. *)
+  fun protectedBytes s = Cbor.Bytes (if s = "\160" then "" else s)
+
+  fun structureBytes (context, fields) =
+    Cbor.encodeCanonical (Cbor.Array (Cbor.Text context :: fields))
+
+  fun macStructure { context, bodyProtected, externalAad, payload } =
+    structureBytes (context,
+      [ protectedBytes bodyProtected, Cbor.Bytes externalAad, Cbor.Bytes payload ])
+
+  fun sigStructure1 { bodyProtected, externalAad, payload } =
+    macStructure { context = "Signature1", bodyProtected = bodyProtected
+                 , externalAad = externalAad, payload = payload }
+
+  fun sigStructureMulti { bodyProtected, signProtected, externalAad, payload } =
+    structureBytes ("Signature",
+      [ protectedBytes bodyProtected, protectedBytes signProtected
+      , Cbor.Bytes externalAad, Cbor.Bytes payload ])
+
+  fun encStructure { context, protected, externalAad } =
+    structureBytes (context, [ protectedBytes protected, Cbor.Bytes externalAad ])
 
   fun sigStructure { context, bodyProtected, externalAad, payload } =
-    Cbor.encodeCanonical
-      (Cbor.Array
-        [ Cbor.Text context
-        , Cbor.Bytes (encodeProtected bodyProtected)
-        , Cbor.Bytes externalAad
-        , Cbor.Bytes payload ])
+    if context = "Signature" then
+      raise Fail "Cose.sigStructure: \"Signature\" needs sigStructureMulti"
+    else
+      macStructure { context = context
+                   , bodyProtected = encodeProtected bodyProtected
+                   , externalAad = externalAad, payload = payload }
 end

@@ -16,13 +16,22 @@
 
 signature COSE =
 sig
+  (* Raised by the header functions below, and by every encoder, for a header
+     that COSE does not allow; the string says why. The message decoders return
+     NONE instead. *)
+  exception Malformed of string
+
   (* A COSE header parameter set. Common labels are surfaced as typed fields;
      any other label/value pairs are preserved verbatim in `rest`.
        1 = alg          (signed int algorithm identifier)
        2 = crit         (array of labels)
-       3 = content type (int here; RFC also allows tstr)
+       3 = content type (int)
        4 = kid          (byte string)
-       5 = IV           (byte string)                                        *)
+       5 = IV           (byte string)
+     COSE also allows a text alg, a text content type and text labels in crit.
+     The typed fields cannot hold those, so when one is received the field is
+     NONE (or []) and the whole pair is in `rest`: check there too before
+     treating alg or crit as absent. *)
   type header =
     { alg         : IntInf.int option
     , crit        : IntInf.int list
@@ -33,13 +42,18 @@ sig
 
   val emptyHeader : header
 
-  (* Header parameter map as an unprotected header (a bare CBOR map). *)
+  (* Header parameter map as an unprotected header (a bare CBOR map).
+     headerToCbor raises Malformed if a label occurs twice, counting the typed
+     fields. headerFromCbor raises Malformed if the item is not a map, a label
+     occurs twice, or a label 1-5 has a value of a type COSE does not allow. *)
   val headerToCbor   : header -> Cbor.t
   val headerFromCbor : Cbor.t -> header
 
   (* Protected header serialization: the canonical CBOR map wrapped as the
      bstr payload that COSE structures embed. Per RFC 8152, an empty header
-     serializes to a zero-length byte string (not an encoded empty map). *)
+     serializes to a zero-length byte string (not an encoded empty map).
+     decodeProtected raises Malformed for invalid CBOR, for bytes after the map,
+     and wherever headerFromCbor does. *)
   val encodeProtected : header -> string
   val decodeProtected : string -> header
 
@@ -83,6 +97,10 @@ sig
     , unprotected : header
     , ciphertext  : string option }
 
+  (* Each decoder takes the tagged or the bare message and returns NONE for
+     anything malformed, including bytes left over after the message. Encoding a
+     decoded message writes its protected headers canonically, which may differ
+     from the bytes that were signed; see receivedProtected. *)
   val encodeSign1 : sign1 -> string
   val decodeSign1 : string -> sign1 option
 
@@ -95,11 +113,46 @@ sig
   val encodeEncrypt0 : encrypt0 -> string
   val decodeEncrypt0 : string -> encrypt0 option
 
-  (* The Sig_structure / MAC_structure that gets serialized to bstr as the
-     to-be-signed / to-be-MACed bytes:
+  (* The body's protected header exactly as transmitted, from an encoded message
+     of any of the four types; NONE if the input is not one. Senders need not
+     encode headers canonically, and signatures and tags cover the bytes they
+     sent, so pass these bytes (not a re-encoded header) to the structure
+     builders below when verifying. *)
+  val receivedProtected : string -> string option
+
+  (* The same for each COSE_Signature of a COSE_Sign message, in order. *)
+  val receivedSignerProtected : string -> string list option
+
+  (* The structures that get signed, MACed or used as AEAD additional data, as
+     canonical CBOR bytes. Protected headers are given as bytes, from
+     encodeProtected or receivedProtected; an encoded empty map (h'a0') is
+     replaced by the zero-length string these structures call for.
+
+       sigStructure1      COSE_Sign1:
+         [ "Signature1", body_protected, external_aad, payload ]
+       sigStructureMulti  one signer of a COSE_Sign:
+         [ "Signature", body_protected, sign_protected, external_aad, payload ]
+       macStructure       context "MAC0" or "MAC":
+         [ context, body_protected, external_aad, payload ]
+       encStructure       context "Encrypt0", "Encrypt", "Enc_Recipient", ...:
+         [ context, protected, external_aad ] *)
+  val sigStructure1 :
+    { bodyProtected : string, externalAad : string, payload : string } -> string
+  val sigStructureMulti :
+    { bodyProtected : string, signProtected : string
+    , externalAad : string, payload : string } -> string
+  val macStructure :
+    { context : string, bodyProtected : string
+    , externalAad : string, payload : string } -> string
+  val encStructure :
+    { context : string, protected : string, externalAad : string } -> string
+
+  (* The 4-element Sig_structure / MAC_structure for a header you are sending:
        [ context, body_protected : bstr, external_aad : bstr, payload : bstr ]
-     `context` is "Signature1" (COSE_Sign1), "MAC0" (COSE_Mac0), "Signature" /
-     "MAC" for the multi-recipient variants. Returns canonical CBOR bytes. *)
+     `context` is "Signature1", "MAC0" or "MAC". The header is encoded
+     canonically, so to verify a received message use sigStructure1 or
+     macStructure with receivedProtected. Raises Fail for "Signature", whose
+     structure has a fifth element: use sigStructureMulti. *)
   val sigStructure :
     { context : string, bodyProtected : header, externalAad : string, payload : string }
     -> string
