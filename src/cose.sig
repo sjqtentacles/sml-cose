@@ -29,9 +29,10 @@ sig
        4 = kid          (byte string)
        5 = IV           (byte string)
      COSE also allows a text alg, a text content type and text labels in crit.
-     The typed fields cannot hold those, so when one is received the field is
-     NONE (or []) and the whole pair is in `rest`: check there too before
-     treating alg or crit as absent. *)
+     The typed fields cannot hold those, so when one is received the whole pair
+     is in `rest`, alg or contentType is NONE, and crit has only the integer
+     labels ([] if there are none): check `rest` too before treating alg or
+     crit as absent. To encode such a header leave its crit as it was. *)
   type header =
     { alg         : IntInf.int option
     , crit        : IntInf.int list
@@ -44,8 +45,9 @@ sig
 
   (* Header parameter map as an unprotected header (a bare CBOR map).
      headerToCbor raises Malformed if a label occurs twice, counting the typed
-     fields. headerFromCbor raises Malformed if the item is not a map, a label
-     occurs twice, or a label 1-5 has a value of a type COSE does not allow. *)
+     fields, or a value has no CBOR encoding. headerFromCbor raises Malformed if
+     the item is not a map, a label occurs twice, or a label 1-5 has a value of a
+     type COSE does not allow. A map inside a value may not repeat a key either. *)
   val headerToCbor   : header -> Cbor.t
   val headerFromCbor : Cbor.t -> header
 
@@ -114,8 +116,8 @@ sig
   val decodeEncrypt0 : string -> encrypt0 option
 
   (* The body's protected header exactly as transmitted, from an encoded message
-     of any of the four types; NONE if the input is not one. Senders need not
-     encode headers canonically, and signatures and tags cover the bytes they
+     of any of the four types; NONE if no decoder above accepts it. Senders need
+     not encode headers canonically, and signatures and tags cover the bytes they
      sent, so pass these bytes (not a re-encoded header) to the structure
      builders below when verifying. *)
   val receivedProtected : string -> string option
@@ -147,11 +149,12 @@ sig
   val encStructure :
     { context : string, protected : string, externalAad : string } -> string
 
-  (* The 4-element Sig_structure / MAC_structure for a header you are sending:
+  (* For SENDING only. The 4-element Sig_structure / MAC_structure for a header:
        [ context, body_protected : bstr, external_aad : bstr, payload : bstr ]
      `context` is "Signature1", "MAC0" or "MAC". The header is encoded
-     canonically, so to verify a received message use sigStructure1 or
-     macStructure with receivedProtected. Raises Fail for "Signature", whose
+     canonically, so a valid message from another sender can fail to verify
+     against it: to verify, use sigStructure1 or macStructure with
+     receivedProtected. Raises Fail for "Signature", whose
      structure has a fifth element: use sigStructureMulti. *)
   val sigStructure :
     { context : string, bodyProtected : header, externalAad : string, payload : string }

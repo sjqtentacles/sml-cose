@@ -103,28 +103,62 @@ struct
       (ignore (sort xs); false) handle Dup => true
     end
 
-  fun checkLabels pairs =
-    if hasDuplicate (List.map (fn (k, _) => Cbor.encodeCanonical k) pairs)
-    then raise Malformed "duplicate header label"
-    else pairs
+  (* Encode, turning any error of Cbor (a number out of range, equal keys in a
+     map) into Malformed. *)
+  fun encodeItem v =
+    Cbor.encodeCanonical v
+    handle _ => raise Malformed "header item that has no CBOR encoding"
+
+  fun checkKeys what pairs =
+    if hasDuplicate (List.map (fn (k, _) => encodeItem k) pairs)
+    then raise Malformed ("duplicate " ^ what)
+    else ()
+
+  (* Maps inside header values (a countersignature holds some) must not repeat
+     a key either: the message could be decoded but not encoded again. *)
+  fun checkValue (Cbor.Map pairs) =
+        (checkKeys "map key in a header value" pairs; List.app (checkValue o #2) pairs)
+    | checkValue (Cbor.Array xs) = List.app checkValue xs
+    | checkValue (Cbor.Tag (_, v)) = checkValue v
+    | checkValue _ = ()
+
+  fun checkPairs pairs =
+    (checkKeys "header label" pairs; List.app (checkValue o #2) pairs)
+
+  fun isText (Cbor.Text _) = true
+    | isText _ = false
+
+  (* The label 2 pair for a header. When `rest` holds a crit with text labels
+     (see headerFromCbor), #crit repeats its integers and adds no pair. *)
+  fun critPairs (h : header) =
+    case (#crit h, List.find (isLbl 2) (#rest h)) of
+      ([], _) => []
+    | (cs, SOME (_, Cbor.Array xs)) =>
+        if List.exists isText xs andalso List.mapPartial cborToInt xs = cs then []
+        else raise Malformed "crit and rest disagree"
+    | (cs, _) => [(lbl 2, Cbor.Array (List.map intToCbor cs))]
 
   fun headerToPairs (h : header) : (Cbor.t * Cbor.t) list =
-    checkLabels
-    ((case #alg h of SOME a => [(lbl 1, intToCbor a)] | NONE => [])
-    @ (case #crit h of [] => [] | cs => [(lbl 2, Cbor.Array (List.map intToCbor cs))])
-    @ (case #contentType h of SOME c => [(lbl 3, intToCbor c)] | NONE => [])
-    @ (case #kid h of SOME k => [(lbl 4, Cbor.Bytes k)] | NONE => [])
-    @ (case #iv h of SOME v => [(lbl 5, Cbor.Bytes v)] | NONE => [])
-    @ #rest h)
+    let
+      val pairs =
+        (case #alg h of SOME a => [(lbl 1, intToCbor a)] | NONE => [])
+        @ critPairs h
+        @ (case #contentType h of SOME c => [(lbl 3, intToCbor c)] | NONE => [])
+        @ (case #kid h of SOME k => [(lbl 4, Cbor.Bytes k)] | NONE => [])
+        @ (case #iv h of SOME v => [(lbl 5, Cbor.Bytes v)] | NONE => [])
+        @ #rest h
+    in
+      checkPairs pairs; ignore (encodeItem (Cbor.Map pairs)); pairs
+    end
 
   fun headerToCbor h = Cbor.Map (headerToPairs h)
 
   (* Labels 1 and 3 may also be text, and crit may list text labels. The typed
-     fields cannot hold those, so such a pair stays in `rest`, as received. Any
-     other type for labels 1-5 is an error. *)
+     fields cannot hold those, so such a pair stays in `rest`, as received; crit
+     still lists the integers. Any other type for labels 1-5 is an error. *)
   fun headerFromCbor (Cbor.Map pairs) : header =
     let
-      val _ = checkLabels pairs
+      val () = checkPairs pairs
       fun bad what = raise Malformed ("bad value for header " ^ what)
       fun valOfLbl n = Option.map #2 (List.find (isLbl n) pairs)
       fun intOrText (n, what) =
@@ -137,11 +171,9 @@ struct
           NONE => NONE
         | SOME (Cbor.Bytes s) => SOME s
         | SOME _ => bad what
-      fun isText (Cbor.Text _) = true
-        | isText _ = false
-      val crit =
+      val (crit, critTexts) =
         case valOfLbl 2 of
-          NONE => []
+          NONE => ([], false)
         | SOME (Cbor.Array (xs as _ :: _)) =>
             let
               val ints = List.mapPartial cborToInt xs
@@ -149,7 +181,7 @@ struct
             in
               if List.length ints + List.length texts <> List.length xs
               then bad "crit"
-              else if List.null texts then ints else []
+              else (ints, not (List.null texts))
             end
         | SOME _ => bad "crit"
       val alg = intOrText (1, "alg")
@@ -158,7 +190,7 @@ struct
       val iv = bytes (5, "IV")
       fun typed p =
         (isLbl 1 p andalso Option.isSome alg)
-        orelse (isLbl 2 p andalso not (List.null crit))
+        orelse (isLbl 2 p andalso not critTexts)
         orelse (isLbl 3 p andalso Option.isSome ct)
         orelse isLbl 4 p orelse isLbl 5 p
     in
@@ -331,13 +363,17 @@ struct
 
   (* ---- protected headers as received ------------------------------------- *)
 
+  (* Only for messages that one of the decoders accepts. *)
   fun messageFields bytes =
-    case decodeWhole bytes of
-      Cbor.Tag (t, Cbor.Array xs) =>
-        if List.exists (fn n => t = IntInf.fromInt n) [16, 17, 18, 98] then xs
-        else raise Fail "not a COSE message"
-    | Cbor.Array xs => xs
-    | _ => raise Fail "not a COSE message"
+    if not (Option.isSome (decodeSign1 bytes) orelse Option.isSome (decodeMac0 bytes)
+            orelse Option.isSome (decodeSign bytes)
+            orelse Option.isSome (decodeEncrypt0 bytes))
+    then raise Fail "not a COSE message"
+    else
+      case Cbor.decode bytes of
+        Cbor.Tag (_, Cbor.Array xs) => xs
+      | Cbor.Array xs => xs
+      | _ => raise Fail "not a COSE message"
 
   fun receivedProtected bytes =
     (case messageFields bytes of
@@ -355,9 +391,14 @@ struct
 
   (* ---- Sig_structure / MAC_structure / Enc_structure --------------------- *)
 
-  (* An empty map may be sent as h'a0' or as a zero-length bstr; the structures
-     use the zero-length form for both. *)
-  fun protectedBytes s = Cbor.Bytes (if s = "\160" then "" else s)
+  (* An empty map may be sent as h'a0' (or with its count in a longer form) or
+     as a zero-length bstr; the structures use the zero-length form for all. *)
+  fun protectedBytes s =
+    Cbor.Bytes
+      (case decodeWhole s of
+         Cbor.Map [] => ""
+       | _ => s)
+      handle Malformed _ => Cbor.Bytes s
 
   fun structureBytes (context, fields) =
     Cbor.encodeCanonical (Cbor.Array (Cbor.Text context :: fields))

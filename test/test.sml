@@ -215,6 +215,9 @@ struct
       val () = checkString "other tag -> NONE" ("NONE",
                   hexOpt (C.receivedProtected (hexToBytes "c18440a0f640")))
 
+      val () = checkString "unprotected field not a map -> NONE" ("NONE",
+                  hexOpt (C.receivedProtected (hexToBytes "844005f640")))
+
       val () = section "structures by message type"
       (* RFC 8152 C.1.1: one signer, empty body header *)
       val () = checkString "Signature (5 elements)"
@@ -243,6 +246,11 @@ struct
                  ("8368456e6372797074304040",
                   bytesToHex (C.encStructure
                     { context = "Encrypt0", protected = "\160", externalAad = "" }))
+      val () = checkString "so does an empty map with a long count"
+                 ("8368456e6372797074304040",
+                  bytesToHex (C.encStructure
+                    { context = "Encrypt0", protected = hexToBytes "b90000"
+                    , externalAad = "" }))
       val () = checkBool "sigStructure rejects \"Signature\""
                  (true, (ignore (C.sigStructure
                     { context = "Signature", bodyProtected = C.emptyHeader
@@ -262,6 +270,19 @@ struct
                  (true, #contentType textual = NONE
                         andalso #alg textual = SOME (IntInf.fromInt 5)
                         andalso List.length (#rest textual) = 1)
+
+      (* a verifier that rejects unknown crit labels must still see the 5 *)
+      val mixed = C.headerFromCbor
+                    (Cbor.Map [(lbl 2, Cbor.Array [lbl 5, Cbor.Text "ab"])])
+      val () = checkBool "crit keeps its integer labels"
+                 (true, #crit mixed = [IntInf.fromInt 5]
+                        andalso List.length (#rest mixed) = 1)
+      val () = checkString "and still encodes as received" ("a1028205626162",
+                 bytesToHex (C.encodeProtected mixed))
+      val () = checkBool "crit and rest that disagree"
+                 (true, malformed (fn () => C.encodeProtected
+                    { alg = NONE, crit = [IntInf.fromInt 6], contentType = NONE
+                    , kid = NONE, iv = NONE, rest = #rest mixed }))
 
       val () = section "invalid values for labels 1-5"
       val () = checkBool "bstr alg" (true, badProtected "a10140")
@@ -287,6 +308,18 @@ struct
       val () = checkBool "encode: rest repeats itself"
                  (true, malformed (fn () => C.headerToCbor
                     (header [(lbl 9, lbl 1), (lbl 8, lbl 1), (lbl 9, lbl 2)])))
+
+      val () = checkBool "unprotected header -> NONE" (false, isSign1 "8440a209010902f640")
+      (* {7: {1: 0, 1: 1}}, {7: [{...}]}, {7: 1({...})}: decodes, cannot encode *)
+      val () = checkBool "map in a value" (true, badProtected "a107a201000101")
+      val () = checkBool "map in an array" (true, badProtected "a10781a201000101")
+      val () = checkBool "map in a tag" (true, badProtected "a107c1a201000101")
+      val () = checkBool "map in a value -> NONE" (false, isSign1 "8440a107a201000101f640")
+      val () = checkBool "map in a value, distinct keys"
+                 (false, badProtected "a107a201000200")
+      val () = checkBool "encode: map in a value"
+                 (true, malformed (fn () => C.headerToCbor
+                    (header [(lbl 7, Cbor.Map [(lbl 1, lbl 0), (lbl 1, lbl 1)])])))
 
       val () = section "trailing bytes"
       val () = checkBool "message alone" (true, isSign1 "8440a0f640")
