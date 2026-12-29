@@ -23,7 +23,7 @@ both [MLton](http://mlton.org/) and [Poly/ML](https://www.polyml.org/).
 
 ## Status
 
-- 88 assertions, green on MLton and Poly/ML (byte-identical output).
+- 98 assertions, green on MLton and Poly/ML (byte-identical output).
 - Vendors `sml-cbor` (Layout B), so the repo builds standalone.
 - Validated against the **RFC 8152 Appendix C.2.1** COSE_Sign1 known-answer
   vector: the encoded message **and** the `Sig_structure` to-be-signed bytes are
@@ -187,7 +187,9 @@ case (Cose.decodeSign1 bytes, Cose.receivedProtected bytes) of
   ciphertext are raw byte strings (one char per byte, 0–255), matching the rest
   of the sjqtentacles crypto/codec family. Tests express them as hex.
 - **Signed integer labels.** Algorithm identifiers and header labels are CBOR
-  signed integers, so ES256 = `-7` round-trips as `Cbor.Nint`.
+  signed integers, so ES256 = `-7` round-trips as `Cbor.Nint`. Those range from
+  `-2^64` to `2^64 - 1`; encoding a value outside that raises `Malformed`, and a
+  bignum (tag 2 or 3) in place of an integer is rejected.
 - **`payload = NONE`** encodes a detached payload as CBOR `null` (`0xf6`).
 - **No crypto.** This repo only lays out the COSE/CBOR structures; producing or
   verifying `signatureBytes`/`tag` is the caller's responsibility.

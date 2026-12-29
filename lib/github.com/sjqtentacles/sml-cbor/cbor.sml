@@ -13,6 +13,9 @@ struct
     | Simple of int
     | Float  of real
 
+  exception EncodeError of string
+  exception DecodeError of string
+
   (* ------------------------------------------------------------------ *)
   (* Helpers                                                              *)
   (* ------------------------------------------------------------------ *)
@@ -22,11 +25,13 @@ struct
   val i256   = IntInf.fromInt 256
   val i65536 = IntInf.fromInt 65536
   val i32    = IntInf.fromInt 32
+  val maxArg = IntInf.pow (IntInf.fromInt 2, 64) - one
 
   fun byteStr (n : IntInf.int) : string =
     String.str (Char.chr (IntInf.toInt n))
 
-  (* Encode a CBOR head: major type mt (0-7) and unsigned value n *)
+  (* Encode a CBOR head: major type mt (0-7) and unsigned value n, which must
+     fit in 64 bits *)
   fun encodeHead (mt : int) (n : IntInf.int) : string =
     let
       val base = IntInf.fromInt (mt * 32)  (* major type in top 3 bits *)
@@ -52,7 +57,9 @@ struct
             val b1 = extract8 r6        val b0 = extract8 (div256 r6)
         in b0 ^ b1 ^ b2 ^ b3 ^ b4 ^ b5 ^ b6 ^ b7 end
     in
-      if n <= IntInf.fromInt 23 then
+      if n < zero orelse n > maxArg then
+        raise EncodeError ("argument out of range: " ^ IntInf.toString n)
+      else if n <= IntInf.fromInt 23 then
         byteStr (base + n)
       else if n <= IntInf.fromInt 255 then
         hd 24 ^ extract8 n
@@ -64,66 +71,84 @@ struct
         hd 27 ^ be8 n
     end
 
-  (* Pack a real (float64) as 8 big-endian bytes using IEEE 754 encoding.
-     Computed manually via Real.toManExp and IntInf arithmetic.
-     All large constants built by multiplication to stay within 30-bit int range. *)
-  fun encodeFloat64 (r : real) : string =
+  (* The low 8*n bits of v as n big-endian bytes *)
+  fun beBytes (n : int) (v : IntInf.int) : string =
+    if n = 0 then ""
+    else beBytes (n - 1) (IntInf.div (v, i256)) ^ byteStr (IntInf.mod (v, i256))
+
+  fun pow2 (k : int) : IntInf.int = IntInf.pow (IntInf.fromInt 2, k)
+
+  (* Encode a float, head included, in the shortest of half (f9), single (fa)
+     and double (fb) precision that represents it exactly. The bits are
+     computed manually via Real.toManExp and IntInf arithmetic. *)
+  fun encodeFloat (r : real) : string =
     let
-      (* Build large IntInf constants safely from small factors *)
-      val pow16   = IntInf.fromInt 65536                (* 2^16 *)
-      val pow32   = pow16 * pow16                       (* 2^32 *)
-      val pow48   = pow32 * pow16                       (* 2^48 *)
-      val pow52   = pow32 * IntInf.fromInt 1048576      (* 2^52 = 2^32 * 2^20 *)
-      val pow56   = pow48 * IntInf.fromInt 256          (* 2^56 *)
+      val neg = Real.signBit r
 
-      val signBit : IntInf.int =
-        if Real.signBit r then one else zero
+      (* A float with `eb` exponent bits and `mb` fraction bits, given its
+         exponent and fraction fields as one number *)
+      fun pack (head, eb, mb) (magnitude : IntInf.int) : string =
+        byteStr (IntInf.fromInt head) ^
+        beBytes ((1 + eb + mb) div 8)
+          (if neg then pow2 (eb + mb) + magnitude else magnitude)
 
-      (* Extract byte k (0 = LSB) from a 64-bit IntInf as a char string *)
-      fun byte (v : IntInf.int) (k : int) : string =
-        let val shifted = case k of
-                            0 => v
-                          | 1 => IntInf.div (v, i256)
-                          | 2 => IntInf.div (v, pow16)
-                          | 3 => IntInf.div (v, IntInf.fromInt 16777216)
-                          | 4 => IntInf.div (v, pow32)
-                          | 5 => IntInf.div (v, pow32 * i256)
-                          | 6 => IntInf.div (v, pow32 * pow16)
-                          | 7 => IntInf.div (v, pow56)
-                          | _ => zero
-        in String.str (Char.chr (IntInf.toInt (IntInf.mod (shifted, i256)))) end
+      val half   = (0xf9, 5, 10)
+      val single = (0xfa, 8, 23)
+      val double = (0xfb, 11, 52)
 
-      fun be8 (v : IntInf.int) : string =
-        byte v 7 ^ byte v 6 ^ byte v 5 ^ byte v 4 ^
-        byte v 3 ^ byte v 2 ^ byte v 1 ^ byte v 0
-
-      fun bits () : IntInf.int =
-        if Real.isNan r then
-          (* quiet NaN: 0x7FF8000000000000 = 2047*2^52 + 2^51 *)
-          IntInf.fromInt 2047 * pow52 + IntInf.div (pow52, IntInf.fromInt 2)
-        else if not (Real.isFinite r) then
-          (* infinity: (sign * 2^11 + 0x7FF) * 2^52 *)
-          (signBit * IntInf.fromInt 2048 + IntInf.fromInt 2047) * pow52
-        else if Real.== (Real.abs r, 0.0) then
-          signBit * IntInf.fromInt 2048 * pow52
-        else
-          let
-            (* Real.toManExp r = {man, exp} with man in [0.5, 1.0) and r = man * 2^exp *)
-            val {man = m, exp = e} = Real.toManExp r
-            (* Stored biased exponent = (e - 1) + 1023 *)
-            val storedExp = e - 1 + 1023
-            (* fraction bits: (2 * |m| - 1) * 2^52, truncated *)
-            val fracR = Real.abs m * 2.0 - 1.0
-            val fracI : IntInf.int =
-              Real.toLargeInt IEEEReal.TO_ZERO
-                (fracR * Real.fromLargeInt pow52)
-          in
-            signBit * IntInf.fromInt 2048 * pow52 +
-            IntInf.fromInt storedExp * pow52 +
-            fracI
-          end
+      (* Narrow the normal double sig * 2^(e-52), 2^52 <= sig < 2^53, to a
+         format with bias `bias` and `mb` fraction bits, if that is exact *)
+      fun narrow (bias, mb) (e : int, sig52 : IntInf.int) : IntInf.int option =
+        let
+          val subnormal = e < 1 - bias
+          (* low bits of sig that the narrower format has no room for *)
+          val drop = 52 - mb + (if subnormal then 1 - bias - e else 0)
+        in
+          if e > bias orelse drop > 52 then NONE
+          else if IntInf.mod (sig52, pow2 drop) <> zero then NONE
+          else
+            let val kept = IntInf.div (sig52, pow2 drop)
+            in
+              (* a normal `kept` includes the implicit leading 1, which adds
+                 one to the exponent field *)
+              SOME (if subnormal then kept
+                    else IntInf.fromInt (e + bias - 1) * pow2 mb + kept)
+            end
+        end
     in
-      be8 (bits ())
+      if Real.isNan r then "\249\126\000"                (* f9 7e 00 *)
+      else if not (Real.isFinite r) then
+        pack half (IntInf.fromInt 31 * pow2 10)
+      else if Real.== (r, 0.0) then pack half zero
+      else
+        let
+          (* r = man * 2^exp with |man| in [0.5, 1.0) *)
+          val {man = m, exp = ex} = Real.toManExp r
+          val e = ex - 1
+        in
+          if e < ~1022 then
+            (* subnormal double: exponent field 0, no implicit leading 1, the
+               fraction counts units of 2^-1074. Scaling by 2^1074 in two
+               steps is exact and stays in range. *)
+            let val scale = Math.pow (2.0, 537.0)
+            in pack double
+                 (Real.toLargeInt IEEEReal.TO_ZERO (Real.abs r * scale * scale))
+            end
+          else
+            let
+              val sig52 : IntInf.int =
+                Real.toLargeInt IEEEReal.TO_ZERO
+                  (Real.abs m * 2.0 * Real.fromLargeInt (pow2 52))
+            in
+              case narrow (15, 10) (e, sig52) of
+                SOME bits => pack half bits
+              | NONE =>
+                  (case narrow (127, 23) (e, sig52) of
+                     SOME bits => pack single bits
+                   | NONE =>
+                       pack double (IntInf.fromInt (e + 1022) * pow2 52 + sig52))
+            end
+        end
     end
 
   (* ------------------------------------------------------------------ *)
@@ -149,16 +174,16 @@ struct
     | Tag (tagNum, child) =>
         encodeHead 6 tagNum ^ encode child
     | Simple sv =>
-        (* simple value: major type 7 *)
-        if sv <= 23 then
+        (* simple value: major type 7. 24..31 have no well-formed encoding
+           (RFC 8949 Section 3.3). *)
+        if sv < 0 orelse sv > 255 orelse (sv >= 24 andalso sv <= 31) then
+          raise EncodeError ("simple value out of range: " ^ Int.toString sv)
+        else if sv <= 23 then
           byteStr (IntInf.fromInt (0xe0 + sv))  (* 0xe0 = 7*32 *)
-        else if sv <= 255 then
-          byteStr (IntInf.fromInt 0xf8) ^ byteStr (IntInf.fromInt sv)
         else
-          raise Fail "Simple value out of range"
+          byteStr (IntInf.fromInt 0xf8) ^ byteStr (IntInf.fromInt sv)
     | Float rv =>
-        (* Always encode as float64 (0xfb) *)
-        byteStr (IntInf.fromInt 0xfb) ^ encodeFloat64 rv
+        encodeFloat rv
 
   (* ------------------------------------------------------------------ *)
   (* Canonical (RFC 8949 Section 4.2.1) encoder                           *)
@@ -187,7 +212,9 @@ struct
      (reusing encode/encodeHead), all lengths are definite, and map entries
      are emitted with keys sorted by the bytewise lexicographic order of
      their canonical-encoded key bytes (String.compare is exactly this:
-     byte-by-byte, with a shorter prefix sorting first). *)
+     byte-by-byte, with a shorter prefix sorting first). Equal keys end up
+     next to each other and are rejected: their order would depend on the
+     input, and RFC 8949 Section 5.6 makes such a map invalid. *)
   fun encodeCanonical (item : t) : string =
     case item of
       Array elems =>
@@ -197,6 +224,11 @@ struct
         let
           val entries = List.map (fn (k, v) => (encodeCanonical k, v)) pairs
           val sorted  = sortBy (fn ((ka, _), (kb, _)) => String.compare (ka, kb)) entries
+          fun checkKeys ((ka, _) :: (rest as (kb, _) :: _)) =
+                if ka = kb then raise EncodeError "duplicate map key"
+                else checkKeys rest
+            | checkKeys _ = ()
+          val () = checkKeys sorted
         in
           encodeHead 5 (IntInf.fromInt (List.length pairs)) ^
           String.concat (List.map (fn (kb, v) => kb ^ encodeCanonical v) sorted)
@@ -212,8 +244,6 @@ struct
   (* Decoder                                                              *)
   (* ------------------------------------------------------------------ *)
 
-  exception DecodeError of string
-
   fun decodeFrom (src : string) (pos : int ref) : t =
     let
       val len = String.size src
@@ -227,7 +257,7 @@ struct
         in pos := !pos + 1; b end
 
       fun readN (n : int) : string =
-        if !pos + n > len then raise DecodeError "truncated input"
+        if n > len - !pos then raise DecodeError "truncated input"
         else
           let val s = String.substring (src, !pos, n)
           in pos := !pos + n; s end
@@ -247,6 +277,18 @@ struct
         else if addInfo = 27 then bytesToIntInf (readN 8)
         else raise DecodeError ("unsupported additional info: " ^ Int.toString addInfo)
 
+      (* The head's argument as a length or item count. It is compared with
+         the remaining input before the conversion to `int`, which would
+         overflow on a hostile length; `unit` is the least number of bytes
+         each counted thing takes. *)
+      fun readCount (unit : int) (addInfo : int) : int =
+        let val n = readArg addInfo
+        in
+          if n * IntInf.fromInt unit > IntInf.fromInt (len - !pos)
+          then raise DecodeError "truncated input"
+          else IntInf.toInt n
+        end
+
       val firstByte = readByte ()
       val mt        = firstByte div 32    (* top 3 bits *)
       val addInfo   = firstByte mod 32    (* bottom 5 bits *)
@@ -255,14 +297,14 @@ struct
         0 => Uint (readArg addInfo)
       | 1 => Nint (readArg addInfo)
       | 2 =>
-          let val sz  = IntInf.toInt (readArg addInfo)
+          let val sz  = readCount 1 addInfo
           in Bytes (readN sz) end
       | 3 =>
-          let val sz  = IntInf.toInt (readArg addInfo)
+          let val sz  = readCount 1 addInfo
           in Text (readN sz) end
       | 4 =>
           let
-            val count = IntInf.toInt (readArg addInfo)
+            val count = readCount 1 addInfo
             fun readElems 0 = []
               | readElems remaining =
                   let val elem = decodeFrom src pos
@@ -270,7 +312,7 @@ struct
           in Array (readElems count) end
       | 5 =>
           let
-            val count = IntInf.toInt (readArg addInfo)
+            val count = readCount 2 addInfo
             fun readPairs 0 = []
               | readPairs remaining =
                   let val k = decodeFrom src pos
@@ -291,7 +333,13 @@ struct
           else if addInfo = 22 then Simple 22   (* null *)
           else if addInfo = 23 then Simple 23   (* undefined *)
           else if addInfo = 24 then
-            Simple (IntInf.toInt (readArg 24))
+            let val sv = readByte ()
+            in
+              if sv < 32 then
+                raise DecodeError ("simple value " ^ Int.toString sv ^
+                                   " in two-byte form")
+              else Simple sv
+            end
           else if addInfo = 25 then
             (* float16: read 2 bytes and decode *)
             let
@@ -338,15 +386,26 @@ struct
               val b4 = ob 4  val b5 = ob 5  val b6 = ob 6  val b7 = ob 7
               val sign64 = if b0 >= 128 then ~1.0 else 1.0
               val exp64  = (b0 mod 128) * 16 + b1 div 16
-              (* 52-bit mantissa from b1[3:0] b2 b3 b4 b5 b6 b7 *)
+              (* 52-bit mantissa from b1[3:0] b2 b3 b4 b5 b6 b7. `b4 *
+                 16777216` alone overflows MLton's 32-bit default Int
+                 whenever b4's top bit is set (roughly half of all encoded
+                 floats), even though the identical int expression never
+                 overflows Poly/ML's 63-bit default Int -- the same hazard
+                 already documented and fixed in sml-msgpack's float64
+                 decoder. Word32 is explicit-width and identical on both
+                 compilers. *)
               val mHi    = (b1 mod 16) * 65536 + b2 * 256 + b3   (* 20 bits *)
-              val mLo32  = b4 * 16777216 + b5 * 65536 + b6 * 256 + b7  (* 32 bits *)
-              val mantR  = Real.fromInt mHi * 4294967296.0 + Real.fromInt mLo32
+              val mLoW =
+                Word32.orb (Word32.<< (Word32.fromInt b4, 0w24),
+                Word32.orb (Word32.<< (Word32.fromInt b5, 0w16),
+                Word32.orb (Word32.<< (Word32.fromInt b6, 0w8), Word32.fromInt b7)))
+              val mLo : LargeInt.int = Word32.toLargeInt mLoW
+              val mantR  = Real.fromInt mHi * 4294967296.0 + Real.fromLargeInt mLo
             in
               if exp64 = 0 then
                 Float (sign64 * mantR * Math.pow (2.0, ~1074.0))
               else if exp64 = 2047 then
-                if mHi = 0 andalso mLo32 = 0 then Float (sign64 * Real.posInf)
+                if mHi = 0 andalso mLo = 0 then Float (sign64 * Real.posInf)
                 else Float (0.0 / 0.0)
               else
                 Float (sign64 * (1.0 + mantR / 4503599627370496.0) *

@@ -321,6 +321,44 @@ struct
                  (true, malformed (fn () => C.headerToCbor
                     (header [(lbl 7, Cbor.Map [(lbl 1, lbl 0), (lbl 1, lbl 1)])])))
 
+      (* {1: 0, 1: 1} as the protected header; {9: 0, 1: 1} must pass *)
+      fun decodes protected =
+        let
+          val p = "45" ^ protected
+          fun ok f hex = Option.isSome (f (hexToBytes hex))
+        in
+          [ ok C.decodeSign1 ("84" ^ p ^ "a0f640"), ok C.decodeMac0 ("84" ^ p ^ "a0f640")
+          , ok C.decodeEncrypt0 ("83" ^ p ^ "a0f6"), ok C.decodeSign ("84" ^ p ^ "a0f680")
+          , ok C.decodeSign ("8440a0f68183" ^ p ^ "a040") ]
+        end
+      val () = checkBool "protected header, every message type -> NONE"
+                 (true, decodes "a201000101" = [false, false, false, false, false])
+      val () = checkBool "distinct labels, every message type"
+                 (true, decodes "a209000101" = [true, true, true, true, true])
+      (* the same label in a longer encoding is still the same label *)
+      val () = checkBool "label repeated as 01 and 1801" (true, badProtected "a20100180101")
+
+      val () = section "64-bit integer limits"
+      val two64 = IntInf.pow (IntInf.fromInt 2, 64)
+      fun algOf hex = Option.map IntInf.toString (#alg (C.decodeProtected (hexToBytes hex)))
+      fun withAlg n : C.header =
+        { alg = SOME n, crit = [], contentType = NONE, kid = NONE, iv = NONE, rest = [] }
+      val () = checkBool "decode alg 2^64 - 1"
+                 (true, algOf "a1011bffffffffffffffff" = SOME "18446744073709551615")
+      val () = checkBool "decode alg -2^64"
+                 (true, algOf "a1013bffffffffffffffff" = SOME "~18446744073709551616")
+      val () = checkString "encode alg 2^64 - 1" ("a1011bffffffffffffffff",
+                 bytesToHex (C.encodeProtected (withAlg (two64 - IntInf.fromInt 1))))
+      val () = checkString "encode alg -2^64" ("a1013bffffffffffffffff",
+                 bytesToHex (C.encodeProtected (withAlg (IntInf.~ two64))))
+      (* no CBOR integer holds these; the old sml-cbor wrote alg 0 *)
+      val () = checkBool "encode alg 2^64" (true, malformed (fn () => C.encodeProtected (withAlg two64)))
+      val () = checkBool "encode alg -2^64 - 1"
+                 (true, malformed (fn () => C.encodeProtected
+                                       (withAlg (IntInf.~ two64 - IntInf.fromInt 1))))
+      (* a bignum (tag 2) is not the CBOR integer that RFC 9052 asks for *)
+      val () = checkBool "bignum alg" (true, badProtected "a101c249010000000000000000")
+
       val () = section "trailing bytes"
       val () = checkBool "message alone" (true, isSign1 "8440a0f640")
       val () = checkBool "message + 00ff" (false, isSign1 "8440a0f64000ff")
