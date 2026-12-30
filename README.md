@@ -23,7 +23,7 @@ both [MLton](http://mlton.org/) and [Poly/ML](https://www.polyml.org/).
 
 ## Status
 
-- 29 assertions, green on MLton and Poly/ML (byte-identical output).
+- 98 assertions, green on MLton and Poly/ML (byte-identical output).
 - Vendors `sml-cbor` (Layout B), so the repo builds standalone.
 - Validated against the **RFC 8152 Appendix C.2.1** COSE_Sign1 known-answer
   vector: the encoded message **and** the `Sig_structure` to-be-signed bytes are
@@ -88,7 +88,9 @@ type header =
   , contentType : IntInf.int option        (* label 3 *)
   , kid         : string option            (* label 4: byte string *)
   , iv          : string option            (* label 5: byte string *)
-  , rest        : (Cbor.t * Cbor.t) list } (* any other labels, verbatim *)
+  , rest        : (Cbor.t * Cbor.t) list } (* everything else, verbatim *)
+
+exception Malformed of string                     (* a header COSE does not allow *)
 
 val emptyHeader     : header
 val headerToCbor    : header -> Cbor.t            (* unprotected map *)
@@ -112,8 +114,23 @@ val encodeMac0     : mac0 -> string       val decodeMac0     : string -> mac0 op
 val encodeSign     : sign -> string       val decodeSign     : string -> sign option
 val encodeEncrypt0 : encrypt0 -> string   val decodeEncrypt0 : string -> encrypt0 option
 
-(* the to-be-signed / to-be-MACed bytes:
-   [ context, body_protected : bstr, external_aad : bstr, payload : bstr ] *)
+(* protected headers exactly as transmitted, for verifying *)
+val receivedProtected       : string -> string option
+val receivedSignerProtected : string -> string list option
+
+(* the to-be-signed / to-be-MACed / additional-data bytes, from header bytes *)
+val sigStructure1 :
+  { bodyProtected : string, externalAad : string, payload : string } -> string
+val sigStructureMulti :
+  { bodyProtected : string, signProtected : string
+  , externalAad : string, payload : string } -> string
+val macStructure :
+  { context : string, bodyProtected : string
+  , externalAad : string, payload : string } -> string
+val encStructure :
+  { context : string, protected : string, externalAad : string } -> string
+
+(* the 4-element form for a header you are sending; not for verifying *)
 val sigStructure :
   { context : string, bodyProtected : header, externalAad : string, payload : string }
   -> string
@@ -124,15 +141,55 @@ val sigStructure :
 | `encodeSign1 s` | canonical CBOR for the tag-18 COSE_Sign1 object |
 | `decodeSign1 b` | parse a (tagged or untagged) COSE_Sign1; `NONE` on any structural mismatch |
 | `encodeProtected h` | the canonical CBOR header map as the `bstr` payload (empty header → `""`) |
-| `sigStructure {...}` | the `["Signature1"/"MAC0"/…, body_protected, external_aad, payload]` array, canonically encoded — the bytes a real signer/verifier operates on |
+| `receivedProtected b` | the body's protected header bytes of an encoded message, exactly as transmitted |
+| `sigStructure1`, `sigStructureMulti`, `macStructure`, `encStructure` | the `Sig_structure` (4 elements for COSE_Sign1, 5 for a COSE_Sign signer), `MAC_structure` and `Enc_structure`, built from protected header bytes |
+| `sigStructure {...}` | the `["Signature1"/"MAC0"/"MAC", body_protected, external_aad, payload]` array for a typed header, canonically encoded; raises `Fail` for `"Signature"` |
+
+### Verifying a received message
+
+Build the bytes to verify from the message as received, not from the decoded
+header:
+
+```sml
+(* bytes : string is the received COSE_Sign1; verify is your signature check *)
+case (Cose.decodeSign1 bytes, Cose.receivedProtected bytes) of
+  (SOME { payload = SOME payload, signatureBytes, ... }, SOME bodyProtected) =>
+    verify (Cose.sigStructure1 { bodyProtected = bodyProtected
+                               , externalAad = "", payload = payload }
+           , signatureBytes)
+| _ => false
+```
+
+| Message | Bytes to verify |
+| --- | --- |
+| `COSE_Sign1` | `sigStructure1` with `receivedProtected` |
+| `COSE_Sign`, each signer | `sigStructureMulti` with `receivedProtected` and that signer's entry of `receivedSignerProtected` |
+| `COSE_Mac0` | `macStructure` with context `"MAC0"` and `receivedProtected` |
+| `COSE_Encrypt0` | `encStructure` with context `"Encrypt0"` and `receivedProtected` (the AEAD additional data) |
+
+`sigStructure` takes a typed header and is only for messages you create.
 
 ### Conventions
 
+- **Verifying: call `receivedProtected`, never `sigStructure`.** COSE senders
+  need not encode headers canonically, and the signature or tag covers the bytes
+  they sent. A decoded header no longer has those bytes: `sigStructure` and the
+  encoders write it canonically, so a valid message can fail to verify. See
+  [Verifying a received message](#verifying-a-received-message).
+- **Malformed headers.** A repeated label, a non-map, bytes after the map, or a
+  label 1-5 with a value of the wrong type (or a repeated key in a map inside a
+  header value) raises `Malformed` from the header
+  functions and gives `NONE` from the message decoders. COSE also allows a text
+  `alg`, a text content type and text labels in `crit`; such a pair is kept in
+  `rest`, with `alg` or the content type `NONE` and `crit` listing only the
+  integer labels, so check `rest` before treating `alg` or `crit` as absent.
 - **Bytes as `string`.** `kid`, `iv`, signatures, MAC tags, payloads and
   ciphertext are raw byte strings (one char per byte, 0–255), matching the rest
   of the sjqtentacles crypto/codec family. Tests express them as hex.
 - **Signed integer labels.** Algorithm identifiers and header labels are CBOR
-  signed integers, so ES256 = `-7` round-trips as `Cbor.Nint`.
+  signed integers, so ES256 = `-7` round-trips as `Cbor.Nint`. Those range from
+  `-2^64` to `2^64 - 1`; encoding a value outside that raises `Malformed`, and a
+  bignum (tag 2 or 3) in place of an integer is rejected.
 - **`payload = NONE`** encodes a detached payload as CBOR `null` (`0xf6`).
 - **No crypto.** This repo only lays out the COSE/CBOR structures; producing or
   verifying `signatureBytes`/`tag` is the caller's responsibility.
